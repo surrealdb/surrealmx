@@ -18,8 +18,10 @@ jobs:
     name: Process Release
     runs-on: ubuntu-latest
     needs: semver
+    environment: crates-io
     permissions:
       contents: write  # required for creating tags and GitHub releases
+      id-token: write  # required for the crates.io OIDC exchange
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -32,12 +34,6 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
 
-      - name: Install a TOML parser
-        run: |
-          curl -L https://github.com/tamasfe/taplo/releases/download/0.8.1/taplo-full-linux-x86_64.gz | gunzip - > taplo
-          chmod +x taplo
-          sudo mv taplo /usr/bin/taplo
-
       - name: Configure git
         run: |
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -47,9 +43,15 @@ jobs:
       - name: Extract version from Cargo.toml
         id: version
         run: |
-          VERSION=$(taplo get -f Cargo.toml "package.version")
+          VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "surrealmx") | .version')
           echo "Version from Cargo.toml: $VERSION"
           echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+      # Exchanges the job's OIDC token for a short-lived crates.io publish token.
+      # It runs before the tag is pushed, so a failed exchange leaves no tag.
+      - name: Authenticate to crates.io
+        id: crates-io-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Create and push tag
         run: |
@@ -58,7 +60,7 @@ jobs:
 
       - name: Publish crate
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
         run: cargo publish
 
       - name: Create GitHub Release
