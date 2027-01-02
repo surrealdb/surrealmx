@@ -20,9 +20,186 @@ use crate::queue::Merge;
 use crate::version_cell::VersionCell;
 use artmap::{EntryRef, Range as ArtRange};
 use byteslice::ByteSlice;
+use std::cmp::Ordering;
+use std::collections::binary_heap::PeekMut;
 use std::collections::btree_map::Range as TreeRange;
+use std::collections::BinaryHeap;
 use std::ops::Bound;
 use std::sync::Arc;
+
+/// Number of entries prefetched into a source's lazy refill buffer on
+/// subsequent advances (after the initial single-entry seek). Chosen to
+/// amortize `BTreeMap` root-to-leaf descents within a single B-tree leaf while
+/// keeping early-termination (`take`) overhead minimal.
+const REFILL_BATCH: usize = 8;
+
+/// One overlapping merge-queue source paired with its lazily-allocated refill
+/// buffer.
+///
+/// The buffer starts empty (zero heap allocation in `MergeQueueIter::new`) and
+/// is populated only if this source is advanced past its initial entry.
+struct SourceCursor {
+	merge: Arc<Merge>,
+	buf: Vec<(ByteSlice, Option<ByteSlice>)>,
+}
+
+/// Heap entry for forward k-way merge: smallest key first, lowest source index
+/// (newest commit) first on ties.
+struct ForwardHead {
+	key: ByteSlice,
+	val: Option<ByteSlice>,
+	source: usize,
+}
+
+impl PartialEq for ForwardHead {
+	#[inline]
+	fn eq(&self, other: &Self) -> bool {
+		self.key == other.key && self.source == other.source
+	}
+}
+
+impl Eq for ForwardHead {}
+
+impl PartialOrd for ForwardHead {
+	#[inline]
+	fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+		Some(self.cmp(other))
+	}
+}
+
+impl Ord for ForwardHead {
+	#[inline]
+	fn cmp(&self, other: &Self) -> Ordering {
+		other.key.cmp(&self.key).then_with(|| other.source.cmp(&self.source))
+	}
+}
+
+/// Heap entry for reverse k-way merge: largest key first, lowest source index
+/// (newest commit) first on ties.
+struct ReverseHead {
+	key: ByteSlice,
+	val: Option<ByteSlice>,
+	source: usize,
+}
+
+impl PartialEq for ReverseHead {
+	#[inline]
+	fn eq(&self, other: &Self) -> bool {
+		self.key == other.key && self.source == other.source
+	}
+}
+
+impl Eq for ReverseHead {}
+
+impl PartialOrd for ReverseHead {
+	#[inline]
+	fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+		Some(self.cmp(other))
+	}
+}
+
+impl Ord for ReverseHead {
+	#[inline]
+	fn cmp(&self, other: &Self) -> Ordering {
+		self.key.cmp(&other.key).then_with(|| other.source.cmp(&self.source))
+	}
+}
+
+/// Common operations on direction-specialized heap entries so forward and
+/// reverse k-way merges share one step implementation without branching on
+/// direction inside `Ord::cmp`.
+trait HeapHead: Ord {
+	const DIRECTION: Direction;
+
+	fn key(&self) -> &ByteSlice;
+	fn source(&self) -> usize;
+	fn replace(&mut self, key: ByteSlice, val: Option<ByteSlice>)
+		-> (ByteSlice, Option<ByteSlice>);
+	fn set(&mut self, key: ByteSlice, val: Option<ByteSlice>);
+	fn into_pair(self) -> (ByteSlice, Option<ByteSlice>);
+}
+
+impl HeapHead for ForwardHead {
+	const DIRECTION: Direction = Direction::Forward;
+
+	#[inline]
+	fn key(&self) -> &ByteSlice {
+		&self.key
+	}
+
+	#[inline]
+	fn source(&self) -> usize {
+		self.source
+	}
+
+	#[inline]
+	fn replace(
+		&mut self,
+		key: ByteSlice,
+		val: Option<ByteSlice>,
+	) -> (ByteSlice, Option<ByteSlice>) {
+		let old_key = std::mem::replace(&mut self.key, key);
+		let old_val = std::mem::replace(&mut self.val, val);
+		(old_key, old_val)
+	}
+
+	#[inline]
+	fn set(&mut self, key: ByteSlice, val: Option<ByteSlice>) {
+		self.key = key;
+		self.val = val;
+	}
+
+	#[inline]
+	fn into_pair(self) -> (ByteSlice, Option<ByteSlice>) {
+		(self.key, self.val)
+	}
+}
+
+impl HeapHead for ReverseHead {
+	const DIRECTION: Direction = Direction::Reverse;
+
+	#[inline]
+	fn key(&self) -> &ByteSlice {
+		&self.key
+	}
+
+	#[inline]
+	fn source(&self) -> usize {
+		self.source
+	}
+
+	#[inline]
+	fn replace(
+		&mut self,
+		key: ByteSlice,
+		val: Option<ByteSlice>,
+	) -> (ByteSlice, Option<ByteSlice>) {
+		let old_key = std::mem::replace(&mut self.key, key);
+		let old_val = std::mem::replace(&mut self.val, val);
+		(old_key, old_val)
+	}
+
+	#[inline]
+	fn set(&mut self, key: ByteSlice, val: Option<ByteSlice>) {
+		self.key = key;
+		self.val = val;
+	}
+
+	#[inline]
+	fn into_pair(self) -> (ByteSlice, Option<ByteSlice>) {
+		(self.key, self.val)
+	}
+}
+
+/// Active-source selection state for [`MergeQueueIter`].
+enum MergeQueueState {
+	Empty,
+	Single {
+		head: Option<(ByteSlice, Option<ByteSlice>)>,
+	},
+	Forward(BinaryHeap<ForwardHead>),
+	Reverse(BinaryHeap<ReverseHead>),
+}
 
 /// Lazy k-way merge iterator over committed merge-queue writesets.
 ///
@@ -31,12 +208,15 @@ use std::sync::Arc;
 /// newest). On a tie, the lowest-index source wins; older sources at the same
 /// key are advanced past it.
 ///
-/// Holds an `Arc<Merge>` per source to keep the underlying `Arc<BTreeMap>`
-/// alive without storing any borrows from it; advancement re-seeks the
-/// `BTreeMap` each step (O(log n) per advance).
+/// Holds an `Arc<Merge>` per overlapping source to keep the underlying
+/// `Arc<BTreeMap>` alive without storing any borrows from it. The initial seek
+/// fetches one entry per overlapping source so early-terminating scans do not
+/// over-fetch; subsequent advances lazily refill a small per-source batch in
+/// one `BTreeMap` range descent, and active sources are selected in O(log k)
+/// via a binary heap (or O(1) when at most one source overlaps the range).
 pub(crate) struct MergeQueueIter {
-	sources: Vec<Arc<Merge>>,
-	heads: Vec<Option<(ByteSlice, Option<ByteSlice>)>>,
+	sources: Vec<SourceCursor>,
+	state: MergeQueueState,
 	beg: ByteSlice,
 	end: ByteSlice,
 	direction: Direction,
@@ -54,13 +234,89 @@ impl MergeQueueIter {
 		end: ByteSlice,
 		direction: Direction,
 	) -> Self {
-		let mut heads = Vec::with_capacity(sources.len());
-		for src in &sources {
-			heads.push(seek_in_writeset(src, direction, &beg, &end, None));
-		}
+		let mut active_sources = Vec::new();
+		let state = match sources.len() {
+			0 => MergeQueueState::Empty,
+			1 => {
+				let mut iter = sources.into_iter();
+				match iter.next() {
+					Some(src) => {
+						if let Some(head) = seek_first_in_writeset(&src, direction, &beg, &end) {
+							active_sources.push(SourceCursor {
+								merge: src,
+								buf: Vec::new(),
+							});
+							MergeQueueState::Single {
+								head: Some(head),
+							}
+						} else {
+							MergeQueueState::Empty
+						}
+					}
+					None => MergeQueueState::Empty,
+				}
+			}
+			n => {
+				active_sources.reserve(n);
+				match direction {
+					Direction::Forward => {
+						let mut active = Vec::with_capacity(n);
+						for src in sources {
+							if let Some((key, val)) =
+								seek_first_in_writeset(&src, direction, &beg, &end)
+							{
+								let idx = active_sources.len();
+								active_sources.push(SourceCursor {
+									merge: src,
+									buf: Vec::new(),
+								});
+								active.push(ForwardHead {
+									key,
+									val,
+									source: idx,
+								});
+							}
+						}
+						match active.len() {
+							0 => MergeQueueState::Empty,
+							1 => MergeQueueState::Single {
+								head: active.pop().map(HeapHead::into_pair),
+							},
+							_ => MergeQueueState::Forward(BinaryHeap::from(active)),
+						}
+					}
+					Direction::Reverse => {
+						let mut active = Vec::with_capacity(n);
+						for src in sources {
+							if let Some((key, val)) =
+								seek_first_in_writeset(&src, direction, &beg, &end)
+							{
+								let idx = active_sources.len();
+								active_sources.push(SourceCursor {
+									merge: src,
+									buf: Vec::new(),
+								});
+								active.push(ReverseHead {
+									key,
+									val,
+									source: idx,
+								});
+							}
+						}
+						match active.len() {
+							0 => MergeQueueState::Empty,
+							1 => MergeQueueState::Single {
+								head: active.pop().map(HeapHead::into_pair),
+							},
+							_ => MergeQueueState::Reverse(BinaryHeap::from(active)),
+						}
+					}
+				}
+			}
+		};
 		Self {
-			sources,
-			heads,
+			sources: active_sources,
+			state,
 			beg,
 			end,
 			direction,
@@ -68,18 +324,14 @@ impl MergeQueueIter {
 	}
 }
 
-/// Seek the next entry within `[beg, end)` for `direction`, optionally past
-/// `after`. Returns owned `(ByteSlice, Option<ByteSlice>)` (refcount clones
-/// only).
-fn seek_in_writeset(
+/// Seek the first entry within `[beg, end)` for `direction`.
+#[inline]
+fn seek_first_in_writeset(
 	src: &Arc<Merge>,
 	direction: Direction,
 	beg: &ByteSlice,
 	end: &ByteSlice,
-	after: Option<&ByteSlice>,
 ) -> Option<(ByteSlice, Option<ByteSlice>)> {
-	// Fast path: if the writeset range does not overlap [beg, end), return None
-	// immediately
 	match (&src.min_key, &src.max_key) {
 		(Some(min), Some(max)) => {
 			if max.as_slice() < beg.as_slice() || min.as_slice() >= end.as_slice() {
@@ -90,28 +342,112 @@ fn seek_in_writeset(
 	}
 
 	let ws = &src.writeset;
-	let entry = match (direction, after) {
-		(Direction::Forward, None) => {
+	let entry = match direction {
+		Direction::Forward => {
 			ws.range::<ByteSlice, _>((Bound::Included(beg), Bound::Excluded(end))).next()
 		}
-		(Direction::Forward, Some(k)) => {
-			ws.range::<ByteSlice, _>((Bound::Excluded(k), Bound::Excluded(end))).next()
-		}
-		(Direction::Reverse, None) => {
+		Direction::Reverse => {
 			ws.range::<ByteSlice, _>((Bound::Included(beg), Bound::Excluded(end))).next_back()
-		}
-		(Direction::Reverse, Some(k)) => {
-			ws.range::<ByteSlice, _>((Bound::Included(beg), Bound::Excluded(k))).next_back()
 		}
 	};
 	entry.map(|(k, v)| (k.clone(), v.clone()))
 }
 
-/// Panic message for the merge-queue head accessors.
-///
-/// `winner` is only ever assigned from an index whose head matched
-/// `Some((k, _))`, so re-reading that head cannot observe `None`.
-const WINNER_HEAD: &str = "winner index is only set for a Some head";
+/// Pop the next entry after `after` from `cursor.buf`, lazily refilling up to
+/// [`REFILL_BATCH`] entries in one `BTreeMap` descent when empty.
+#[inline]
+fn next_in_source(
+	cursor: &mut SourceCursor,
+	direction: Direction,
+	beg: &ByteSlice,
+	end: &ByteSlice,
+	after: &ByteSlice,
+) -> Option<(ByteSlice, Option<ByteSlice>)> {
+	if let Some(entry) = cursor.buf.pop() {
+		return Some(entry);
+	}
+	let src = &cursor.merge;
+	match (&src.min_key, &src.max_key) {
+		(Some(min), Some(max)) => match direction {
+			Direction::Forward => {
+				if after.as_slice() >= max.as_slice() {
+					return None;
+				}
+			}
+			Direction::Reverse => {
+				if after.as_slice() <= min.as_slice() {
+					return None;
+				}
+			}
+		},
+		_ => return None,
+	}
+
+	let ws = &src.writeset;
+	match direction {
+		Direction::Forward => {
+			let mut iter = ws.range::<ByteSlice, _>((Bound::Excluded(after), Bound::Excluded(end)));
+			let first = iter.next().map(|(k, v)| (k.clone(), v.clone()))?;
+			if cursor.buf.capacity() == 0 {
+				cursor.buf.reserve_exact(REFILL_BATCH - 1);
+			}
+			for (k, v) in iter.take(REFILL_BATCH - 1) {
+				cursor.buf.push((k.clone(), v.clone()));
+			}
+			cursor.buf.reverse();
+			Some(first)
+		}
+		Direction::Reverse => {
+			let mut iter =
+				ws.range::<ByteSlice, _>((Bound::Included(beg), Bound::Excluded(after))).rev();
+			let first = iter.next().map(|(k, v)| (k.clone(), v.clone()))?;
+			if cursor.buf.capacity() == 0 {
+				cursor.buf.reserve_exact(REFILL_BATCH - 1);
+			}
+			for (k, v) in iter.take(REFILL_BATCH - 1) {
+				cursor.buf.push((k.clone(), v.clone()));
+			}
+			cursor.buf.reverse();
+			Some(first)
+		}
+	}
+}
+
+/// Pop the next deduplicated entry from a direction-specialized binary heap,
+/// advancing the winning source and any older sources tied at the same key.
+#[inline]
+fn next_from_heap<H: HeapHead>(
+	heap: &mut BinaryHeap<H>,
+	sources: &mut [SourceCursor],
+	beg: &ByteSlice,
+	end: &ByteSlice,
+) -> Option<(ByteSlice, Option<ByteSlice>)> {
+	let (out_key, out_val) = {
+		let mut top = heap.peek_mut()?;
+		let src_idx = top.source();
+		if let Some((nk, nv)) =
+			next_in_source(&mut sources[src_idx], H::DIRECTION, beg, end, top.key())
+		{
+			top.replace(nk, nv)
+		} else {
+			PeekMut::pop(top).into_pair()
+		}
+	};
+	// Advance any older sources sitting on the same key
+	while heap.peek().is_some_and(|h| h.key() == &out_key) {
+		if let Some(mut dup) = heap.peek_mut() {
+			let dup_idx = dup.source();
+			if let Some((nk, nv)) =
+				next_in_source(&mut sources[dup_idx], H::DIRECTION, beg, end, &out_key)
+			{
+				dup.set(nk, nv);
+			} else {
+				PeekMut::pop(dup);
+			}
+		}
+	}
+	Some((out_key, out_val))
+}
 
 /// Panic message for the three-way merge accessors below.
 ///
@@ -123,54 +459,28 @@ impl Iterator for MergeQueueIter {
 	type Item = (ByteSlice, Option<ByteSlice>);
 
 	fn next(&mut self) -> Option<Self::Item> {
-		// Find the winning source: smallest (Forward) or largest (Reverse)
-		// head. On ties, lower index wins (newest), so a strict comparison
-		// keeps the first-seen source as the winner.
-		let mut winner: Option<usize> = None;
-		for (i, head) in self.heads.iter().enumerate() {
-			let Some((k, _)) = head else {
-				continue;
-			};
-			match winner {
-				None => winner = Some(i),
-				Some(wi) => {
-					let (wk, _) = self.heads[wi].as_ref().expect(WINNER_HEAD);
-					let take = match self.direction {
-						Direction::Forward => k < wk,
-						Direction::Reverse => k > wk,
-					};
-					if take {
-						winner = Some(i);
-					}
-				}
-			}
-		}
-		let winner = winner?;
-		let (out_key, out_val) = self.heads[winner].take().expect(WINNER_HEAD);
-		// Discard older duplicates at the same key, re-seeking past it.
-		for i in (winner + 1)..self.heads.len() {
-			let same = self.heads[i].as_ref().is_some_and(|(k, _)| k == &out_key);
-			if same {
-				let new = seek_in_writeset(
-					&self.sources[i],
+		match &mut self.state {
+			MergeQueueState::Empty => None,
+			MergeQueueState::Single {
+				head,
+			} => {
+				let (out_key, out_val) = head.take()?;
+				*head = next_in_source(
+					&mut self.sources[0],
 					self.direction,
 					&self.beg,
 					&self.end,
-					Some(&out_key),
+					&out_key,
 				);
-				self.heads[i] = new;
+				Some((out_key, out_val))
+			}
+			MergeQueueState::Forward(heap) => {
+				next_from_heap(heap, &mut self.sources, &self.beg, &self.end)
+			}
+			MergeQueueState::Reverse(heap) => {
+				next_from_heap(heap, &mut self.sources, &self.beg, &self.end)
 			}
 		}
-		// Advance the winning source.
-		let new = seek_in_writeset(
-			&self.sources[winner],
-			self.direction,
-			&self.beg,
-			&self.end,
-			Some(&out_key),
-		);
-		self.heads[winner] = new;
-		Some((out_key, out_val))
 	}
 }
 
@@ -694,6 +1004,171 @@ impl Iterator for MergeIterator<'_> {
 					return Some((key_clone, value_opt));
 				}
 				KeySource::None => return None,
+			}
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::collections::BTreeMap;
+
+	fn make_merge(entries: &[(&str, Option<&str>)]) -> Arc<Merge> {
+		let mut ws = BTreeMap::new();
+		for (k, v) in entries {
+			ws.insert(ByteSlice::from(*k), v.map(ByteSlice::from));
+		}
+		Arc::new(Merge::new(Arc::new(ws)))
+	}
+
+	/// Independent reference: materialize newest-first sources into one
+	/// `BTreeMap` and slice `[beg, end)` in `direction`.
+	fn reference_merge(
+		sources: &[Arc<Merge>],
+		beg: &ByteSlice,
+		end: &ByteSlice,
+		direction: Direction,
+	) -> Vec<(ByteSlice, Option<ByteSlice>)> {
+		let mut merged: BTreeMap<ByteSlice, Option<ByteSlice>> = BTreeMap::new();
+		// Apply oldest-to-newest so lower indices (newer) overwrite older ones.
+		for src in sources.iter().rev() {
+			for (k, v) in
+				src.writeset.range::<ByteSlice, _>((Bound::Included(beg), Bound::Excluded(end)))
+			{
+				merged.insert(k.clone(), v.clone());
+			}
+		}
+		match direction {
+			Direction::Forward => merged.into_iter().collect(),
+			Direction::Reverse => merged.into_iter().rev().collect(),
+		}
+	}
+
+	fn assert_matches_reference(sources: Vec<Arc<Merge>>, beg: &str, end: &str) {
+		let beg = ByteSlice::from(beg);
+		let end = ByteSlice::from(end);
+		for direction in [Direction::Forward, Direction::Reverse] {
+			let expected = reference_merge(&sources, &beg, &end, direction);
+			let actual: Vec<_> =
+				MergeQueueIter::new(sources.clone(), beg.clone(), end.clone(), direction).collect();
+			assert_eq!(actual, expected, "direction={direction:?}");
+		}
+	}
+
+	#[test]
+	fn merge_queue_iter_empty_and_disjoint_sources() {
+		assert_matches_reference(Vec::new(), "a", "z");
+		assert_matches_reference(vec![make_merge(&[])], "a", "z");
+		assert_matches_reference(
+			vec![make_merge(&[("a", Some("1"))]), make_merge(&[("z", Some("2"))])],
+			"b",
+			"z",
+		);
+		// Exclusive end bound must not be yielded; inclusive beg bound must be
+		// yielded
+		assert_matches_reference(
+			vec![make_merge(&[("a", Some("1")), ("b", Some("2")), ("c", Some("3"))])],
+			"b",
+			"c",
+		);
+		// Source whose min/max spans [beg, end) but whose only key >= beg
+		// equals the exclusive end bound
+		assert_matches_reference(vec![make_merge(&[("a", Some("1")), ("c", Some("3"))])], "b", "c");
+	}
+
+	#[test]
+	fn merge_queue_iter_single_source_across_refill_boundaries() {
+		for &count in &[1usize, 2, 7, 8, 9, 15, 16, 17, 35] {
+			let mut ws = BTreeMap::new();
+			for i in 0..count {
+				let k = ByteSlice::from(format!("k_{i:04}"));
+				let v = if i % 3 == 0 {
+					None
+				} else {
+					Some(ByteSlice::from(format!("v_{i:04}")))
+				};
+				ws.insert(k, v);
+			}
+			let sources = vec![Arc::new(Merge::new(Arc::new(ws)))];
+			assert_matches_reference(sources.clone(), "k_0000", "k_9999");
+			// Partial sub-range straddling refill boundaries
+			assert_matches_reference(sources, "k_0002", "k_0019");
+		}
+	}
+
+	#[test]
+	fn merge_queue_iter_single_active_among_many_non_overlapping() {
+		let sources = vec![
+			make_merge(&[("a0", Some("1")), ("a1", Some("2"))]),
+			make_merge(&[
+				("m0", Some("v0")),
+				("m1", None),
+				("m2", Some("v2")),
+				("m3", Some("v3")),
+				("m4", Some("v4")),
+				("m5", Some("v5")),
+				("m6", Some("v6")),
+				("m7", Some("v7")),
+				("m8", Some("v8")),
+				("m9", Some("v9")),
+			]),
+			make_merge(&[("z0", Some("9"))]),
+		];
+		assert_matches_reference(sources, "m0", "m9");
+	}
+
+	#[test]
+	fn merge_queue_iter_newest_wins_and_tombstones() {
+		// Source 0 is newest, source 3 is oldest.
+		let sources = vec![
+			make_merge(&[("b", None), ("d", Some("new_d"))]),
+			make_merge(&[("a", Some("s1_a")), ("b", Some("s1_b")), ("c", None)]),
+			make_merge(&[("b", Some("s2_b")), ("c", Some("s2_c")), ("d", None)]),
+			make_merge(&[("a", Some("s3_a")), ("e", Some("s3_e"))]),
+		];
+		assert_matches_reference(sources, "a", "f");
+	}
+
+	#[test]
+	fn merge_queue_iter_many_sources_refill_and_ties() {
+		// Exercises many sources with collisions across refill boundaries in
+		// both Forward and Reverse directions, matching the benchmark key
+		// distribution.
+		let (num_sources, total_keys, keys_per_source) = if cfg!(miri) {
+			(8usize, 60usize, 12usize)
+		} else {
+			(64usize, 250usize, 25usize)
+		};
+		let mut sources = Vec::with_capacity(num_sources);
+		for i in 0..num_sources {
+			let mut ws = BTreeMap::new();
+			for j in 0..keys_per_source {
+				let key_idx = (i.wrapping_mul(31) + j.wrapping_mul(17)) % total_keys;
+				let key = ByteSlice::from(format!("key_{key_idx:06}"));
+				let val = if (i + j) % 5 == 0 {
+					None
+				} else {
+					Some(ByteSlice::from(format!("src_{i}_val_{j}")))
+				};
+				ws.insert(key, val);
+			}
+			sources.push(Arc::new(Merge::new(Arc::new(ws))));
+		}
+		assert_matches_reference(sources.clone(), "key_000000", "key_000250");
+		assert_matches_reference(sources.clone(), "key_000010", "key_000180");
+
+		// Early termination via take() matches prefix of reference
+		let beg = ByteSlice::from("key_000000");
+		let end = ByteSlice::from("key_000250");
+		for direction in [Direction::Forward, Direction::Reverse] {
+			let expected = reference_merge(&sources, &beg, &end, direction);
+			for &n in &[0usize, 1, 7, 8, 9, 100] {
+				let actual: Vec<_> =
+					MergeQueueIter::new(sources.clone(), beg.clone(), end.clone(), direction)
+						.take(n)
+						.collect();
+				assert_eq!(actual, expected[..n.min(expected.len())]);
 			}
 		}
 	}
